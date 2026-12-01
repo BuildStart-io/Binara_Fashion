@@ -35,6 +35,80 @@ function formatOutboundWithMarkers(msg: ConversationMessage): string {
   return parts.join("\n");
 }
 
+function normalizeForProductMatch(s: string): string {
+  return (s || "")
+    .toLowerCase()
+    .replace(/ඟ/g, "ග")
+    .replace(/ෝ/g, "ො")
+    .replace(/ේ/g, "ෙ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function appendProductMedia(
+  prod: any,
+  imageUrls: string[],
+  mediaProductNames: string[],
+  currentVideoUrl: string | null
+): string | null {
+  if (prod.name && !mediaProductNames.includes(prod.name)) {
+    mediaProductNames.push(prod.name);
+  }
+  if (Array.isArray(prod.images)) {
+    for (const img of prod.images) {
+      if (typeof img === "string" && img.trim() && !imageUrls.includes(img.trim())) {
+        imageUrls.push(img.trim());
+      }
+    }
+  }
+  if (!currentVideoUrl && prod.video_url && typeof prod.video_url === "string" && prod.video_url.trim()) {
+    return prod.video_url.trim();
+  }
+  return currentVideoUrl;
+}
+
+/** Fallback matcher used only when the AI explicitly says photos are attached but omitted <PRODUCT_MEDIA>. */
+function findFallbackProductForMedia(responseText: string, products: any[]): any | null {
+  const normResp = normalizeForProductMatch(responseText);
+  const genericTokens = new Set(["ශොර්ට්", "ශොට්", "ෂොර්ට්", "shorts", "short", "උස", "අගල්", "cotton", "brand", "single", "jersey"]);
+  const aliasMap: Record<string, string[]> = {
+    "පොප්කොන්": ["popcorn", "පොප්කොන්"],
+    "popcorn": ["popcorn", "පොප්කොන්"],
+    "singlejersey": ["singlejersey", "single jersey", "සින්ගල් ජෙසි", "සිංගල් ජෙසි"],
+    "rib": ["rib", "රිබ්"],
+    "kyela": ["kyela"],
+  };
+
+  let bestProd: any = null;
+  let bestScore = 0;
+
+  for (const p of products) {
+    const normName = normalizeForProductMatch(p.name || "");
+    const tokens = normName.split(/[^a-z0-9\u0D80-\u0DFF]+/).filter((t) => t && !genericTokens.has(t));
+    if (tokens.length === 0) continue;
+
+    // If product specifies a height/number (e.g. 16, 18, 20), require it to appear if any number is in the name.
+    const numTokens = tokens.filter((t) => /^\d+$/.test(t));
+    if (numTokens.length > 0 && !numTokens.every((n) => new RegExp(`\\b${n}\\b`).test(normResp))) {
+      continue;
+    }
+
+    let score = 0;
+    for (const tok of tokens) {
+      const variants = aliasMap[tok] || [tok];
+      if (variants.some((v) => normResp.includes(v))) {
+        score += /^\d+$/.test(tok) ? 2 : 3;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestProd = p;
+    }
+  }
+
+  return bestScore >= 3 ? bestProd : null;
+}
+
 serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -726,19 +800,7 @@ JSON ORDER SCHEMAS:
           });
         }
         if (prod) {
-          if (prod.name && !mediaProductNames.includes(prod.name)) {
-            mediaProductNames.push(prod.name);
-          }
-          if (Array.isArray(prod.images)) {
-            for (const img of prod.images) {
-              if (typeof img === "string" && img.trim() && !imageUrls.includes(img.trim())) {
-                imageUrls.push(img.trim());
-              }
-            }
-          }
-          if (!videoUrl && prod.video_url && typeof prod.video_url === "string" && prod.video_url.trim()) {
-            videoUrl = prod.video_url.trim();
-          }
+          videoUrl = appendProductMedia(prod, imageUrls, mediaProductNames, videoUrl);
         }
       }
     }
@@ -748,6 +810,20 @@ JSON ORDER SCHEMAS:
     for (const m of legacyImgMatches) {
       const u = m[1].trim();
       if (u && !imageUrls.includes(u)) imageUrls.push(u);
+    }
+
+    // Fallback consistency guard: if the AI explicitly wrote "here are the photos" for a catalog product
+    // without emitting <PRODUCT_MEDIA>, resolve that product's media automatically.
+    if (imageUrls.length === 0) {
+      const claimsPhotosAttached = /(?:පින්තූර\s*(?:මෙන්න|පහතින්|පහත)|පහත\s*පින්තූර|පහතින්.*පින්තූර|මෙන්න.*පින්තූර)/i.test(responseText);
+      const isAskingWhichProduct = /(?:කැමති\s*වර්ගය|මොන\s*වර්ගය|වර්ගය\s*මොකක්ද)/i.test(responseText);
+      if (claimsPhotosAttached && !isAskingWhichProduct) {
+        const fallbackProd = findFallbackProductForMedia(responseText, products);
+        if (fallbackProd) {
+          console.log(`[MEDIA] Fallback matched "${fallbackProd.name}" because reply promised photos without <PRODUCT_MEDIA>.`);
+          videoUrl = appendProductMedia(fallbackProd, imageUrls, mediaProductNames, videoUrl);
+        }
+      }
     }
 
     // Anti-image-spamming protection (per-URL):
@@ -760,7 +836,7 @@ JSON ORDER SCHEMAS:
         }
       }
     }
-    const explicitlyAskedForPhotos = /(?:ph?ot+o+s?|poto+s?|pic+s?|img|images?|පින්තූර|පින්තුර|පොටෝ|පොටො|පටෝ|colou?rs?|පාට)/i.test(trimmedMessage);
+    const explicitlyAskedForPhotos = /(?:(?:ph?ot+o+s?|pht+h?o+s?|poto+s?|pic(?:ture)?s?|img|images?|colou?rs?)\b|පින්තූර|පින්තුර|පොටෝ|පොටො|පටෝ|පාට)/i.test(trimmedMessage);
 
     if (previouslySentUrls.size > 0 && !explicitlyAskedForPhotos) {
       const beforeCount = imageUrls.length;
