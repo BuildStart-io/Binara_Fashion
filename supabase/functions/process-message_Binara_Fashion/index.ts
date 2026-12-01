@@ -226,8 +226,13 @@ async function processMessage(
   );
 
 
-  // Skip replying to media messages (images, PDFs, videos, etc.)
+  // Skip replying to media messages (images, PDFs, videos, etc.), but notify vendor on customer images
   if (isMediaMessage) {
+    if (messageType === "image") {
+      await maybeNotifyVendorImage(
+        supabase, supabaseUrl, supabaseServiceKey, userId, phoneNumber, senderName, messageText, inboundMsg?.id, sessionApiKey, corrId
+      );
+    }
     console.log(`[${corrId}] Media message (type: ${messageType}) from ${phoneNumber}, stored but not replying`);
     return;
   }
@@ -355,10 +360,14 @@ async function processMessage(
 
   const replyMessage = aiData.response;
   const replyImageUrls: string[] = Array.isArray(aiData.imageUrls) ? aiData.imageUrls : (aiData.imageUrl ? [aiData.imageUrl] : []);
+  const mediaProductNames: string[] = Array.isArray(aiData.mediaProductNames) ? aiData.mediaProductNames : [];
   const replyVideoUrl = aiData.videoUrl || null;
   const followupMessage = aiData.followupMessage || null;
   const faqMedia: string[] = Array.isArray(aiData.faqMedia) ? aiData.faqMedia : [];
-  console.log(`[${corrId}] AI reply: ${replyMessage?.substring(0, 100)}${replyImageUrls.length > 0 ? ` (with ${replyImageUrls.length} images)` : ""}${replyVideoUrl ? " (with video)" : ""}${followupMessage ? " (with followup)" : ""}`);
+  const vendorEscalation: string | null = typeof aiData.vendorEscalation === "string" && aiData.vendorEscalation.trim()
+    ? aiData.vendorEscalation.trim()
+    : null;
+  console.log(`[${corrId}] AI reply: ${replyMessage?.substring(0, 100)}${replyImageUrls.length > 0 ? ` (with ${replyImageUrls.length} images)` : ""}${replyVideoUrl ? " (with video)" : ""}${followupMessage ? " (with followup)" : ""}${vendorEscalation ? " (escalated to vendor)" : ""}`);
 
   // 7. Store outgoing message
   mark("store_outbound_start");
@@ -367,7 +376,13 @@ async function processMessage(
     message: replyMessage,
     direction: "outbound",
     message_type: replyImageUrls.length > 0 ? "image" : "text",
-    metadata: { correlationId: corrId, imageUrls: replyImageUrls, ...(faqMedia.length > 0 ? { faqMedia } : {}) },
+    metadata: {
+      correlationId: corrId,
+      imageUrls: replyImageUrls,
+      ...(mediaProductNames.length > 0 ? { mediaProductNames } : {}),
+      ...(faqMedia.length > 0 ? { faqMedia } : {}),
+      ...(vendorEscalation ? { vendorEscalated: true, escalationReason: vendorEscalation } : {}),
+    },
     user_id: userId,
   });
   mark("store_outbound_end");
@@ -392,6 +407,13 @@ async function processMessage(
 
   // Send text message last
   await sendWhatsApp(supabaseUrl, supabaseServiceKey, phoneNumber, replyMessage, null, sessionApiKey);
+
+  // If AI escalated an unknown inquiry to the vendor, alert the order_notifications number
+  if (vendorEscalation) {
+    const displayPhone = String(phoneNumber || "").split("@")[0];
+    const escMsg = `❓ Customer Question Needs Your Reply\n👤 ${senderName || "Unknown"}\n📱 ${displayPhone}\n🗨️ Message: ${String(messageText || "").substring(0, 300)}\n📝 Bot note: ${vendorEscalation}\n\n(Bot asked the customer to please wait.)`;
+    await notifyVendor(supabase, supabaseUrl, supabaseServiceKey, userId, sessionApiKey, escMsg, corrId);
+  }
 
   // Send order follow-up message if present
   if (followupMessage) {
@@ -632,6 +654,121 @@ async function registerContact(supabase: any, userId: string, phoneNumber: strin
 }
 
 /**
+ * Sends a plain WhatsApp alert to the vendor number configured in
+ * Settings -> Chatbot -> Order Notifications (`order_notifications`).
+ */
+async function notifyVendor(
+  supabase: any,
+  supabaseUrl: string,
+  supabaseServiceKey: string,
+  userId: string,
+  sessionApiKey: string | null,
+  message: string,
+  corrId: string
+): Promise<boolean> {
+  try {
+    const { data: notifSettings } = await supabase
+      .from("settings")
+      .select("value")
+      .eq("key", "order_notifications")
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    let ownerPhone = notifSettings?.value?.phone ? String(notifSettings.value.phone).replace(/\D/g, "") : null;
+    if (!ownerPhone) return false;
+    if (ownerPhone.startsWith("0") && ownerPhone.length === 10) {
+      ownerPhone = "94" + ownerPhone.substring(1);
+    } else if (ownerPhone.length === 9) {
+      ownerPhone = "94" + ownerPhone;
+    }
+
+    let sendApiKey = sessionApiKey || null;
+    if (!sendApiKey) {
+      const { data: sessionData } = await supabase
+        .from("user_wsender_sessions")
+        .select("session_api_key")
+        .eq("user_id", userId)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      sendApiKey = sessionData?.session_api_key || null;
+    }
+
+    const res = await fetch(`${supabaseUrl}/functions/v1/send-whatsapp_Binara_Fashion`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${supabaseServiceKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ to: ownerPhone, message, sessionApiKey: sendApiKey }),
+    });
+    if (!res.ok) {
+      console.error(`[${corrId}] Vendor notification failed:`, (await res.text()).substring(0, 200));
+      return false;
+    }
+    console.log(`[${corrId}] Vendor notification sent to ${ownerPhone}`);
+    return true;
+  } catch (e) {
+    console.error(`[${corrId}] notifyVendor failed:`, (e as Error).message);
+    return false;
+  }
+}
+
+/**
+ * Alerts the vendor when a customer sends an image (e.g. color screenshots or payment slip),
+ * throttled to at most once per 60s per customer so multi-image bursts send one alert.
+ */
+async function maybeNotifyVendorImage(
+  supabase: any,
+  supabaseUrl: string,
+  supabaseServiceKey: string,
+  userId: string,
+  phoneNumber: string,
+  senderName: string | null,
+  messageText: string | null,
+  inboundMsgId: string | undefined,
+  sessionApiKey: string | null,
+  corrId: string
+) {
+  try {
+    const sinceIso = new Date(Date.now() - 60_000).toISOString();
+    const { data: recentRows } = await supabase
+      .from("conversations")
+      .select("id, metadata")
+      .eq("user_id", userId)
+      .eq("phone_number", phoneNumber)
+      .eq("direction", "inbound")
+      .gte("created_at", sinceIso)
+      .order("created_at", { ascending: false })
+      .limit(10);
+
+    const alreadyNotified = (recentRows || []).some(
+      (r: any) => r.id !== inboundMsgId && Boolean(r.metadata?.vendorImageNotifiedAt)
+    );
+    if (alreadyNotified) {
+      console.log(`[${corrId}] Skipping duplicate vendor image alert for ${phoneNumber} (burst throttled)`);
+      return;
+    }
+
+    const displayPhone = String(phoneNumber || "").split("@")[0];
+    const caption = String(messageText || "").trim();
+    const captionLine = caption ? `\n💬 Caption: ${caption.substring(0, 300)}` : "";
+    const message = `🖼️ Customer Sent an Image\n👤 ${senderName || "Unknown"}\n📱 ${displayPhone}${captionLine}\n\nPlease check and reply accordingly.`;
+
+    const sent = await notifyVendor(supabase, supabaseUrl, supabaseServiceKey, userId, sessionApiKey, message, corrId);
+    if (sent && inboundMsgId) {
+      const currentMeta = (recentRows || []).find((r: any) => r.id === inboundMsgId)?.metadata || {};
+      await supabase
+        .from("conversations")
+        .update({ metadata: { ...currentMeta, vendorImageNotifiedAt: new Date().toISOString() } })
+        .eq("id", inboundMsgId);
+    }
+  } catch (e) {
+    console.error(`[${corrId}] maybeNotifyVendorImage failed:`, (e as Error).message);
+  }
+}
+
+/**
  * Growth-plan only: when a contact crosses the qualified-lead threshold
  * (6 inbound messages), send a plain (non-AI) WhatsApp alert to the owner
  * number configured in Settings → Chatbot → Order Notifications.
@@ -664,21 +801,6 @@ async function maybeNotifyQualifiedLead(
 
     if ((inboundCount || 0) !== 6) return; // only the moment they qualify
 
-    const { data: notifSettings } = await supabase
-      .from("settings")
-      .select("value")
-      .eq("key", "order_notifications")
-      .eq("user_id", userId)
-      .maybeSingle();
-
-    let ownerPhone = notifSettings?.value?.phone ? String(notifSettings.value.phone).replace(/\D/g, "") : null;
-    if (!ownerPhone) return;
-    if (ownerPhone.startsWith("0") && ownerPhone.length === 10) {
-      ownerPhone = "94" + ownerPhone.substring(1);
-    } else if (ownerPhone.length === 9) {
-      ownerPhone = "94" + ownerPhone;
-    }
-
     const { data: lastMsgs } = await supabase
       .from("conversations")
       .select("message, created_at")
@@ -697,31 +819,7 @@ async function maybeNotifyQualifiedLead(
     const displayPhone = String(phoneNumber || "").split("@")[0];
     const message = `🌟 QUALIFIED LEAD\n👤 ${senderName || "Unknown"}\n📱 ${displayPhone}\n\n🗨️ Last 3 messages:\n${messages}`;
 
-    let sendApiKey = sessionApiKey || null;
-    if (!sendApiKey) {
-      const { data: sessionData } = await supabase
-        .from("user_wsender_sessions")
-        .select("session_api_key")
-        .eq("user_id", userId)
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      sendApiKey = sessionData?.session_api_key || null;
-    }
-
-    const res = await fetch(`${supabaseUrl}/functions/v1/send-whatsapp_Binara_Fashion`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${supabaseServiceKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ to: ownerPhone, message, sessionApiKey: sendApiKey }),
-    });
-    if (!res.ok) {
-      console.error(`[${corrId}] Lead notification failed:`, (await res.text()).substring(0, 200));
-    } else {
-      console.log(`[${corrId}] Qualified lead notification sent to ${ownerPhone}`);
-    }
+    await notifyVendor(supabase, supabaseUrl, supabaseServiceKey, userId, sessionApiKey, message, corrId);
   } catch (e) {
     console.error(`[${corrId}] maybeNotifyQualifiedLead failed:`, (e as Error).message);
   }

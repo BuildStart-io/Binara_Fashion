@@ -14,6 +14,27 @@ interface ConversationMessage {
   metadata?: any;
 }
 
+/** Appends non-visible state markers (sent product photos, vendor escalations) to outbound history turns for the AI. */
+function formatOutboundWithMarkers(msg: ConversationMessage): string {
+  if (msg.direction !== "outbound") return msg.message;
+  const parts: string[] = [msg.message];
+  const hasImages =
+    msg.message_type === "image" ||
+    (Array.isArray(msg.metadata?.imageUrls) && msg.metadata.imageUrls.length > 0);
+  if (hasImages) {
+    const names =
+      Array.isArray(msg.metadata?.mediaProductNames) && msg.metadata.mediaProductNames.length > 0
+        ? `: ${msg.metadata.mediaProductNames.join(", ")}`
+        : "";
+    parts.push(`📷 [Product Photos Sent${names}]`);
+  }
+  if (msg.metadata?.vendorEscalated) {
+    const reason = msg.metadata.escalationReason ? `: ${msg.metadata.escalationReason}` : "";
+    parts.push(`⏳ [Escalated to vendor — told customer to please wait${reason}]`);
+  }
+  return parts.join("\n");
+}
+
 serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -183,11 +204,7 @@ serve(async (req) => {
     const trackedFaqIds = faqs.filter(f => f.is_tracked).map(f => f.id);
 
     const conversationContext = (Array.isArray(conversationHistory) ? conversationHistory : [])
-      .map(msg => {
-        const hasImages = msg.message_type === "image" || (msg.metadata?.imageUrls && Array.isArray(msg.metadata.imageUrls) && msg.metadata.imageUrls.length > 0);
-        const imgTag = hasImages ? " 📷 [Product Photos Sent]" : "";
-        return `${msg.direction === "inbound" ? "Customer" : "Assistant"}: ${msg.message}${imgTag}`;
-      })
+      .map(msg => `${msg.direction === "inbound" ? "Customer" : "Assistant"}: ${formatOutboundWithMarkers(msg)}`)
       .join("\n");
 
     const systemPrompt = `You are a WhatsApp chatbot assistant for a business.
@@ -261,8 +278,15 @@ PRODUCT PHOTOS & MEDIA:
 - To send product photos, append <PRODUCT_MEDIA>product_name</PRODUCT_MEDIA> at the very END of your message (use exact product name from catalog below).
 - Send photos immediately when a specific product is introduced or selected by the customer (in Step 2 or direct inquiry/ad), so the customer sees the colors and item photos right away along with the package prices.
 - DO NOT send photos on the initial generic greeting (Step 1) to prevent image spamming.
-- Do NOT re-send photos if already marked as sent in history (📷 [Product Photos Sent]) unless customer asks again.
-- Product video: Append <VIDEO_URL>url</VIDEO_URL> at the END if product has a video and customer asks.
+- Do NOT re-send photos if already marked as sent in history for that same product (📷 [Product Photos Sent: ...]) unless customer asks again. If the customer switches to a different product, DO send that new product's photos with <PRODUCT_MEDIA>product_name</PRODUCT_MEDIA>.
+- Product video: Append <VIDEO_URL>url</VIDEO_URL> at the END ONLY if that product actually has a Video URL listed in the catalog and the customer asks.
+
+UNKNOWN INFO & VENDOR ESCALATION:
+- Never guess or invent any product detail, measurement, pocket count, per-color stock availability, missing photo/video, order tracking status, or unconfigured policy.
+- If the customer asks anything you cannot verify directly from the PRODUCT CATALOG, FREQUENTLY ASKED QUESTIONS, STORE DELIVERY POLICY, or PAYMENT RULES below:
+  1. Reply politely in Sinhala asking them to please wait while we check with our team (e.g., "කරුණාකර මදක් රැඳී සිටින්න, මම අපේ කෙනෙකුගෙන් මේ ගැන විමසා ඔබට ඉක්මනින් දන්වන්නම්. 🌸").
+  2. Append <VENDOR_ESCALATE>concise summary of what the customer asked</VENDOR_ESCALATE> at the very END.
+- If the conversation history already contains ⏳ [Escalated to vendor — told customer to please wait...] for the same unanswered question (and no team reply followed yet), do NOT guess an answer or emit <VENDOR_ESCALATE> again for the same point — politely remind them our team is checking and will reply shortly, or assist with other catalog items meanwhile.
 
 FAQ TRACKING:
 - If your response uses an FAQ, append <USED_FAQS>id1,id2</USED_FAQS> at the very END.
@@ -304,13 +328,9 @@ JSON ORDER SCHEMAS:
     }
 
     for (const msg of sanitizedHistory) {
-      const hasImages = msg.message_type === "image" || (msg.metadata?.imageUrls && Array.isArray(msg.metadata.imageUrls) && msg.metadata.imageUrls.length > 0);
-      const content = (msg.direction === "outbound" && hasImages)
-        ? `${msg.message}\n📷 [Product Photos Sent]`
-        : msg.message;
       messages.push({
         role: msg.direction === "inbound" ? "user" : "assistant",
-        content,
+        content: formatOutboundWithMarkers(msg),
       });
     }
 
@@ -686,6 +706,7 @@ JSON ORDER SCHEMAS:
     // All string-based blocking heuristics and word-guessing regexes are removed.
     // ------------------------------------------------------------------
     let imageUrls: string[] = [];
+    const mediaProductNames: string[] = [];
     let videoUrl: string | null = null;
 
     const productMediaMatches = Array.from(responseText.matchAll(/<PRODUCT_MEDIA>([\s\S]*?)<\/PRODUCT_MEDIA>/gi));
@@ -705,6 +726,9 @@ JSON ORDER SCHEMAS:
           });
         }
         if (prod) {
+          if (prod.name && !mediaProductNames.includes(prod.name)) {
+            mediaProductNames.push(prod.name);
+          }
           if (Array.isArray(prod.images)) {
             for (const img of prod.images) {
               if (typeof img === "string" && img.trim() && !imageUrls.includes(img.trim())) {
@@ -726,16 +750,24 @@ JSON ORDER SCHEMAS:
       if (u && !imageUrls.includes(u)) imageUrls.push(u);
     }
 
-    // Anti-image-spamming protection:
-    // If product photos were already sent in prior turns, and the customer didn't explicitly request photos again, suppress re-sending images.
-    const alreadySentPhotos = (Array.isArray(conversationHistory) ? conversationHistory : []).some(
-      (m: any) => m.direction === "outbound" && (m.message_type === "image" || (m.metadata?.imageUrls && m.metadata.imageUrls.length > 0))
-    );
-    const explicitlyAskedForPhotos = /(?:photo|pic|image|පින්තූර|පින්තුර|photos?|pics?|images?)/i.test(trimmedMessage);
+    // Anti-image-spamming protection (per-URL):
+    // Filter out only URLs already sent earlier in this conversation, unless the customer explicitly asks for photos/colors again.
+    const previouslySentUrls = new Set<string>();
+    for (const m of (Array.isArray(conversationHistory) ? conversationHistory : [])) {
+      if (m.direction === "outbound" && Array.isArray(m.metadata?.imageUrls)) {
+        for (const u of m.metadata.imageUrls) {
+          if (typeof u === "string" && u.trim()) previouslySentUrls.add(u.trim());
+        }
+      }
+    }
+    const explicitlyAskedForPhotos = /(?:ph?ot+o+s?|poto+s?|pic+s?|img|images?|පින්තූර|පින්තුර|පොටෝ|පොටො|පටෝ|colou?rs?|පාට)/i.test(trimmedMessage);
 
-    if (alreadySentPhotos && !explicitlyAskedForPhotos) {
-      console.log(`[MEDIA] Suppressing duplicate product photos for ${phoneNumber} to prevent image spamming.`);
-      imageUrls = [];
+    if (previouslySentUrls.size > 0 && !explicitlyAskedForPhotos) {
+      const beforeCount = imageUrls.length;
+      imageUrls = imageUrls.filter((u) => !previouslySentUrls.has(u));
+      if (imageUrls.length < beforeCount) {
+        console.log(`[MEDIA] Filtered ${beforeCount - imageUrls.length} previously sent photo(s) for ${phoneNumber} (${imageUrls.length} new remaining).`);
+      }
     }
 
     const MAX_PRODUCT_IMAGES = 12;
@@ -752,6 +784,10 @@ JSON ORDER SCHEMAS:
       videoUrl = videoUrlMatch[1].trim();
     }
 
+    // Extract vendor escalation summary if present via tag
+    const vendorEscalateMatch = responseText.match(/<VENDOR_ESCALATE>([\s\S]*?)<\/VENDOR_ESCALATE>/i);
+    const vendorEscalation = vendorEscalateMatch ? vendorEscalateMatch[1].trim() || "Unknown customer inquiry" : null;
+
     // Aggressively strip any JSON or technical markup from the response
     let cleanResponse = responseText;
     // Remove complete tagged blocks WITH their content first
@@ -760,12 +796,14 @@ JSON ORDER SCHEMAS:
     cleanResponse = cleanResponse.replace(/<IMAGE_URL>[\s\S]*?<\/IMAGE_URL>/g, "");
     cleanResponse = cleanResponse.replace(/<VIDEO_URL>[\s\S]*?<\/VIDEO_URL>/g, "");
     cleanResponse = cleanResponse.replace(/<USED_FAQS>[\s\S]*?<\/USED_FAQS>/g, "");
+    cleanResponse = cleanResponse.replace(/<VENDOR_ESCALATE>[\s\S]*?<\/VENDOR_ESCALATE>/gi, "");
     // Remove truncated/incomplete tags and everything after them
     cleanResponse = cleanResponse.replace(/<PRODUCT_MEDIA>[\s\S]*/gi, "");
     cleanResponse = cleanResponse.replace(/<ORDER_JSON>[\s\S]*/g, "");
     cleanResponse = cleanResponse.replace(/<IMAGE_URL>[\s\S]*/g, "");
     cleanResponse = cleanResponse.replace(/<VIDEO_URL>[\s\S]*/g, "");
     cleanResponse = cleanResponse.replace(/<USED_FAQS>[\s\S]*/g, "");
+    cleanResponse = cleanResponse.replace(/<VENDOR_ESCALATE>[\s\S]*/gi, "");
     // Remove [ID: ...] product tags if leaked
     cleanResponse = cleanResponse.replace(/\[ID:[^\]]*\]/gi, "");
     // Remove any remaining orphan uppercase XML-like tags
@@ -824,7 +862,7 @@ JSON ORDER SCHEMAS:
     }
 
     return new Response(
-      JSON.stringify({ response: cleanResponse, orderCreated, imageUrl, imageUrls, videoUrl, followupMessage, faqMedia }),
+      JSON.stringify({ response: cleanResponse, orderCreated, imageUrl, imageUrls, mediaProductNames, videoUrl, followupMessage, faqMedia, vendorEscalation }),
       { headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
   } catch (error) {
