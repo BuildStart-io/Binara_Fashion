@@ -292,7 +292,7 @@ async function processMessage(
 
   const { data: conversationHistory } = await historyQuery
     .order("created_at", { ascending: false })
-    .limit(10);
+    .limit(25);
   mark("history_end");
 
   // 6. Call AI chat with timeout

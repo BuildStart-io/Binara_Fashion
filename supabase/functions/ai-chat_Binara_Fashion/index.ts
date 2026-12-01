@@ -738,6 +738,12 @@ JSON ORDER SCHEMAS:
       imageUrls = [];
     }
 
+    const MAX_PRODUCT_IMAGES = 12;
+    if (imageUrls.length > MAX_PRODUCT_IMAGES) {
+      console.log(`[MEDIA] Capping product photos from ${imageUrls.length} to ${MAX_PRODUCT_IMAGES} for ${phoneNumber}.`);
+      imageUrls = imageUrls.slice(0, MAX_PRODUCT_IMAGES);
+    }
+
     const imageUrl = imageUrls.length > 0 ? imageUrls[0] : null;
 
     // Extract video URL if present via tag
