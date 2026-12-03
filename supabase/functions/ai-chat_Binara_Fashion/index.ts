@@ -268,7 +268,8 @@ serve(async (req) => {
       }
       return line;
     }).join("\n");
-
+    // line note this may need to be aded after the testing
+    // OUT-OF-CATALOG ITEMS (Do NOT escalate): The PRODUCT CATALOG below is the COMPLETE list of items we sell. If the customer asks for a product or category that is NOT in the catalog , do NOT escalate to the vendor and do NOT emit <VENDOR_ESCALATE>. Politely reply in Sinhala that we do not carry that item, and briefly introduce the products we do have in the catalog.
     // Build FAQ context with IDs so AI can report which ones it used
     const faqContext = faqs.map(f =>
       `[FAQ_ID:${f.id}] Q: ${f.question}\nA: ${f.answer}${f.products?.name ? ` (Related to: ${f.products.name})` : ""}`
@@ -357,7 +358,8 @@ PRODUCT PHOTOS & MEDIA:
 
 UNKNOWN INFO & VENDOR ESCALATION:
 - Never guess or invent any product detail, measurement, pocket count, per-color stock availability, missing photo/video, order tracking status, or unconfigured policy.
-- If the customer asks anything you cannot verify directly from the PRODUCT CATALOG, FREQUENTLY ASKED QUESTIONS, STORE DELIVERY POLICY, or PAYMENT RULES below:
+
+- CONFUSING / HUMAN-CHECK QUESTIONS (Escalate): Only escalate when the customer asks something confusing or specific that cannot be answered from the PRODUCT CATALOG, FREQUENTLY ASKED QUESTIONS, STORE DELIVERY POLICY, or PAYMENT RULES and requires human checking (such as order tracking/status, per-color stock availability of a catalog item, unconfigured policy questions, complaints, or custom/bulk requests):
   1. Reply politely in Sinhala asking them to please wait while we check with our team (e.g., "කරුණාකර මදක් රැඳී සිටින්න, මම අපේ කෙනෙකුගෙන් මේ ගැන විමසා ඔබට ඉක්මනින් දන්වන්නම්. 🌸").
   2. Append <VENDOR_ESCALATE>concise summary of what the customer asked</VENDOR_ESCALATE> at the very END.
 - If the conversation history already contains ⏳ [Escalated to vendor — told customer to please wait...] for the same unanswered question (and no team reply followed yet), do NOT guess an answer or emit <VENDOR_ESCALATE> again for the same point — politely remind them our team is checking and will reply shortly, or assist with other catalog items meanwhile.
